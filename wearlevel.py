@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import copy
 import datetime as _dt
 import threading
 from typing import Any
@@ -65,9 +66,11 @@ class WearLevelEngine:
             self.blocks: list[Block] = []
             self.events: list[dict[str, Any]] = []
             self.last_migration: dict[str, Any] | None = None
+            self.last_batch: dict[str, Any] | None = None
             self.last_threshold = 20
             self.total_moved = 0
             self._write_seq = 0
+            self._physical_writes = 0
             self._seed_blocks()
             self._log("系统", "info", "演练环境已初始化（10 个块 × 8 页）。")
 
@@ -85,6 +88,7 @@ class WearLevelEngine:
 
     def _new_page(self, lpn: int, content: str, cold: bool) -> dict[str, Any]:
         self._write_seq += 1
+        self._physical_writes += 1
         return {
             "lpn": lpn,
             "content": content,
@@ -204,7 +208,7 @@ class WearLevelEngine:
                 "normal_count": sum(1 for p in logical if not p["cold"]),
                 "total_erase": sum(b.erase_count for b in self.blocks),
                 "cold_free": cold_free,
-                "physical_writes": self._write_seq,
+                "physical_writes": self._physical_writes,
                 "total_moved": self.total_moved,
                 "last_moved": self.last_migration["pages_moved"]
                 if self.last_migration
@@ -227,6 +231,7 @@ class WearLevelEngine:
                 ],
                 "fault": dict(self.fault),
                 "last_migration": self.last_migration,
+                "last_batch": self.last_batch,
                 "events": list(reversed(self.events))[:30],
                 "threshold": self.last_threshold,
                 "block_size": BLOCK_SIZE,
@@ -308,6 +313,205 @@ class WearLevelEngine:
                 )
             self._log("逻辑写入", "success", detail)
             return result
+
+    # ------------------------------------------------------------------ 批量写入
+    def write_batch(self, entries: list[dict[str, Any]], keep_partial: bool) -> dict[str, Any]:
+        """按现有分池规则执行一批“同批覆盖合并”写入。
+
+        1. 同一逻辑页只取末条；各页按“末条”在批中的先后顺序写入。
+        2. 某页在所属池分不到空页时就暂时跳过该页，照常尝试其余页。
+        3. 一轮写完后，按同一顺序再试受阻页（跨池覆盖可能让受阻池产生可回收块），
+           直到一轮没有新页写成。
+        4. 仍有页写不下：keep_partial=True 保留已写成项，否则整批撤回。
+        未落盘页保留批前的内容与映射；本批物理写入/擦除次数增量单独统计。
+        """
+        with self.lock:
+            # 同一页只取末条；各页按“末条”在批中的先后顺序写入。
+            deduped: list[dict[str, Any]] = []
+            last_index: dict[int, int] = {}
+            last_item: dict[int, dict[str, Any]] = {}
+            for idx, entry in enumerate(entries):
+                lpn = entry["lpn"]
+                last_index[lpn] = idx
+                last_item[lpn] = {
+                    "lpn": lpn,
+                    "content": entry["content"],
+                    "cold": entry["cold"],
+                }
+            for lpn in sorted(last_index, key=lambda x: last_index[x]):
+                deduped.append(last_item[lpn])
+            ignored = len(entries) - len(deduped)
+
+            # 批前快照：未落盘页保持批前内容与映射；整批撤回时恢复旧物理页。
+            # 物理页内容按块整体留存，因为本批的跨池覆盖可能把某个池里的块
+            # 写成“零有效页”，使 _allocate 在重试轮次里擦除该块。
+            pre_state: dict[int, dict[str, Any] | None] = {}
+            for item in deduped:
+                old = self.read(item["lpn"])
+                pre_state[item["lpn"]] = (
+                    {
+                        "block": old["block"],
+                        "page": old["page"],
+                        "content": old["content"],
+                        "cold": old["cold"],
+                    }
+                    if old
+                    else None
+                )
+                item["_old"] = old
+            blocks_snapshot = {
+                b.id: (b.erase_count, copy.deepcopy(b.pages)) for b in self.blocks
+            }
+
+            committed: list[dict[str, Any]] = []
+            committed_lpns: set[int] = set()
+            blocked: list[dict[str, Any]] = []
+            rounds: list[dict[str, Any]] = []
+            reclaimed: list[str] = []
+
+            def attempt(item: dict[str, Any], body: list[dict[str, Any]]) -> bool:
+                pool = "cold" if item["cold"] else "normal"
+                erase_before_alloc = sum(b.erase_count for b in self.blocks)
+                allocated = self._allocate(pool)
+                erase_after_alloc = sum(b.erase_count for b in self.blocks)
+                if allocated is None:
+                    item["reason"] = (
+                        ("冷数据池" if item["cold"] else "普通写入池")
+                        + "没有可用空页"
+                    )
+                    return False
+                old = item["_old"]
+                if old:
+                    source = self._block(old["block"])
+                    source.pages[old["page"]]["state"] = "obsolete"
+                block, page_idx = allocated
+                new_page = self._new_page(item["lpn"], item["content"], item["cold"])
+                block.pages[page_idx] = new_page
+                if erase_after_alloc > erase_before_alloc:
+                    reclaimed.append(block.id)
+                committed.append(
+                    {
+                        "lpn": item["lpn"],
+                        "block": block.id,
+                        "page": page_idx,
+                        "write_seq": new_page["write_seq"],
+                        "cold": item["cold"],
+                        "overwrote": old,
+                        "write": 1,
+                        "erase": erase_after_alloc - erase_before_alloc,
+                    }
+                )
+                committed_lpns.add(item["lpn"])
+                body.append(
+                    {
+                        "lpn": item["lpn"],
+                        "result": "written",
+                        "block": block.id,
+                        "page": page_idx,
+                    }
+                )
+                return True
+
+            # 第一轮按合并后的顺序写；受阻页进入 blocked，供后续轮次重试。
+            body = []
+            for item in deduped:
+                if not attempt(item, body):
+                    blocked.append(item)
+                    body.append({"lpn": item["lpn"], "result": "blocked"})
+            rounds.append({"index": len(rounds) + 1, "pages": body})
+            # 后续轮次：按同一顺序重试受阻页，直到一整轮没有新页写成。
+            while blocked:
+                retry, blocked = blocked, []
+                body = []
+                for item in retry:
+                    if attempt(item, body):
+                        item["retried"] = True
+                    else:
+                        blocked.append(item)
+                        body.append({"lpn": item["lpn"], "result": "blocked"})
+                rounds.append({"index": len(rounds) + 1, "pages": body})
+                if blocked == retry:
+                    break
+
+            unfinished = [item for item in deduped if item["lpn"] not in committed_lpns]
+            if unfinished and not keep_partial:
+                self._rollback_batch(blocks_snapshot)
+                # 撤回后这些页并不存在，累计物理写计数同步扣回，保持一致。
+                self._physical_writes -= len(committed)
+                committed = []
+                reclaimed = []
+                status, ok = "aborted", False
+                message = "存在写不下的页，整批已撤回；批前内容与映射保持不变。"
+            elif unfinished:
+                status, ok = "partial", False
+                message = "存在写不下的页；已写成的页保留，未落盘页保持批前内容与映射。"
+            else:
+                status, ok = "success", True
+                message = f"全部 {len(deduped)} 个逻辑页均已落盘。"
+
+            landed = [
+                {"lpn": c["lpn"], "block": c["block"], "page": c["page"],
+                 "cold": c["cold"], "write_seq": c["write_seq"],
+                 "overwrote": c["overwrote"], "erase": c["erase"]}
+                for c in committed
+            ]
+            missing = [
+                {
+                    "lpn": item["lpn"],
+                    "content": item["content"],
+                    "cold": item["cold"],
+                    "pre": pre_state[item["lpn"]],
+                    "reason": item.get("reason", "本轮未能分配空页"),
+                    "retried": bool(item.get("retried")),
+                }
+                for item in unfinished
+            ]
+            writes_delta = sum(c["write"] for c in committed)
+            erases_delta = sum(c["erase"] for c in committed)
+            detail = (
+                f"输入 {len(entries)} 条，同页合并后 {len(deduped)} 页（忽略 {ignored} 条过期覆盖）；"
+                f"落盘 {len(landed)} 页，未落盘 {len(missing)} 页；"
+                f"物理写入 +{writes_delta}，擦除 +{erases_delta}"
+                f"{'（整批已撤回）' if status == 'aborted' else ''}。"
+            )
+            self._log(
+                "批量写入",
+                "success" if ok else ("warning" if status == "partial" else "error"),
+                detail,
+            )
+            result = {
+                "ok": ok,
+                "status": status,
+                "message": message,
+                "input": len(entries),
+                "deduped": len(deduped),
+                "ignored": ignored,
+                # 实际落盘 / 未落盘（未落盘的在整批撤回后也确实没有落盘）
+                "landed": landed,
+                "missing": missing,
+                "writes_delta": writes_delta,
+                "erases_delta": erases_delta,
+                "rounds": rounds,
+                "reclaimed": sorted(set(reclaimed)),
+                "keep_partial": keep_partial,
+                "logical_writes": len(committed),
+            }
+            self.last_batch = result
+            return result
+
+    def _rollback_batch(
+        self, blocks_snapshot: dict[str, tuple[int, list[dict[str, Any] | None]]]
+    ) -> None:
+        """整批撤回：把每个块的页与擦除次数恢复到批前快照。
+
+        快照按块保存，因此也覆盖了本批中途因“零有效页回收”而擦除的块
+        （该块的原有内容与映射一并恢复）。
+        """
+        for block in self.blocks:
+            erase_count, pages = blocks_snapshot[block.id]
+            block.erase_count = erase_count
+            block.pages = copy.deepcopy(pages)
+        self._log("批量写入", "info", "整批撤回完成：新页已移除，批前映射与擦除计数已恢复。")
 
     # ------------------------------------------------------------------ 故障注入
     def set_fault(self, enabled: bool, at_page: int) -> dict[str, Any]:
@@ -433,6 +637,7 @@ class WearLevelEngine:
 
     def _new_write_seq(self) -> int:
         self._write_seq += 1
+        self._physical_writes += 1
         return self._write_seq
 
     # ------------------------------------------------------------------ 日志

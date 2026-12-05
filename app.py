@@ -45,6 +45,43 @@ def api_read():
     return jsonify(page)
 
 
+def _parse_writes():
+    """校验并归一化批量写入的 JSON。
+
+    支持两种写法：``{"writes": [...]}`` 或直接传数组；每条含 lpn、content、cold。
+    """
+    payload = request.get_json(silent=True)
+    if isinstance(payload, dict):
+        raw = payload.get("writes")
+        keep_partial = bool(payload.get("keep_partial", False))
+    elif isinstance(payload, list):
+        raw = payload
+        keep_partial = False
+    else:
+        raise ValueError("请提交 JSON 数组，或 {writes: [...], keep_partial: bool}。")
+    if not isinstance(raw, list):
+        raise ValueError("writes 必须是数组。")
+    if not raw:
+        raise ValueError("写入记录不能为空。")
+    entries = []
+    for idx, entry in enumerate(raw, start=1):
+        if not isinstance(entry, dict):
+            raise ValueError(f"第 {idx} 条记录必须是对象。")
+        try:
+            lpn = _as_int(entry.get("lpn"), "lpn")
+        except ValueError as exc:
+            raise ValueError(f"第 {idx} 条记录：{exc}")
+        if lpn < 0:
+            raise ValueError(f"第 {idx} 条记录：逻辑页号不能为负数。")
+        content = str(entry.get("content", "")).strip()
+        if not content:
+            raise ValueError(f"第 {idx} 条记录：内容不能为空。")
+        if len(content) > 120:
+            raise ValueError(f"第 {idx} 条记录：内容过长（最多 120 个字符）。")
+        entries.append({"lpn": lpn, "content": content, "cold": bool(entry.get("cold", False))})
+    return entries, keep_partial
+
+
 @app.post("/api/write")
 def api_write():
     payload = request.get_json(silent=True) or {}
@@ -62,6 +99,16 @@ def api_write():
     return jsonify(result)
 
 
+@app.post("/api/write-batch")
+def api_write_batch():
+    try:
+        entries, keep_partial = _parse_writes()
+    except ValueError as exc:
+        return _json_error(str(exc))
+    result = engine.write_batch(entries, keep_partial)
+    # 全部落盘 200；部分落盘/整批撤回 409，便于脚本识别未完整提交的批次。
+    status = 200 if result["status"] == "success" else 409
+    return jsonify(result), status
 @app.post("/api/migrate")
 def api_migrate():
     payload = request.get_json(silent=True) or {}

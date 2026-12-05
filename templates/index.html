@@ -59,6 +59,29 @@
   </div>
 
   <section class="card">
+    <h2>3. 批量覆盖写合并 <span class="hint inline">同页取末条 · 池满跳过 · 受阻页按序重试 · 可保留或整批撤回</span></h2>
+    <p class="hint">
+      按时间顺序粘贴写入记录，每行一条：<code>逻辑页号,冷热标记,内容</code>。冷热标记可写
+      <code>冷</code>/<code>热</code>、<code>cold</code>/<code>hot</code> 或 <code>true</code>/<code>false</code>；
+      内容可含逗号。同一页只取末条，各页按末条在批中的先后顺序写入；某页所属池满时先跳过并照常写其余页，
+      之后按同一顺序重试受阻页（跨池覆盖可能让受阻池出现可回收块），直到一轮没有新页写成。
+    </p>
+    <div class="row">
+      <button id="sampleOverwriteBtn" class="secondary">填入重复覆盖示例</button>
+      <button id="sampleMixedBtn" class="secondary">填入混合示例</button>
+      <label class="check"><input id="keepPartial" type="checkbox" checked> 写不下时保留已写成项（否则整批撤回）</label>
+    </div>
+    <textarea id="batchInput" spellcheck="false" placeholder="1,冷,归档版本 A&#10;2,热,在线更新 v1&#10;1,冷,归档版本 B（同页只留这条末条）"></textarea>
+    <div class="row">
+      <button id="batchBtn">执行批量写入</button>
+      <span class="hint inline">未落盘页保留批前的内容与映射；整批撤回时恢复批前映射与擦除计数。</span>
+    </div>
+    <div class="result" id="batchResult"></div>
+    <div class="batch-summary" id="batchSummary"></div>
+    <div class="batch-lists" id="batchLists"></div>
+  </section>
+
+  <section class="card">
     <h2>物理块视图 <span class="hint inline">每块 {{ block_size }} 页 · 顺序追加写 · 擦除次数仅在擦块时 +1</span></h2>
     <div class="legend">
       <span><i class="cell valid cold"></i>有效冷数据</span>

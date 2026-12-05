@@ -102,6 +102,156 @@ function renderMigration(m) {
   setResult(document.getElementById("migrateResult"), m.message, kind);
 }
 
+const COLD_TOKENS = new Set(["冷", "冷数据", "cold", "true", "1", "y", "yes"]);
+const HOT_TOKENS = new Set(["热", "热数据", "普通", "hot", "false", "0", "n", "no"]);
+
+function parseBatchText(text) {
+  const entries = [];
+  const errors = [];
+  text.split(/\r?\n/).forEach((raw, idx) => {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) return;
+    const parts = line.split(/[,，\t]/);
+    if (parts.length < 3) {
+      errors.push(`第 ${idx + 1} 行：格式应为 逻辑页号,冷热标记,内容`);
+      return;
+    }
+    const lpnText = parts[0].trim();
+    const token = parts[1].trim().toLowerCase();
+    const content = parts.slice(2).join(",").trim();
+    if (!/^\d+$/.test(lpnText)) {
+      errors.push(`第 ${idx + 1} 行：逻辑页号必须是非负整数`);
+      return;
+    }
+    if (!COLD_TOKENS.has(token) && !HOT_TOKENS.has(token)) {
+      errors.push(`第 ${idx + 1} 行：冷热标记应为 冷/热、cold/hot 或 true/false`);
+      return;
+    }
+    if (!content) {
+      errors.push(`第 ${idx + 1} 行：内容不能为空`);
+      return;
+    }
+    entries.push({ lpn: Number(lpnText), cold: COLD_TOKENS.has(token), content });
+  });
+  return { entries, errors };
+}
+
+function batchSummary(result) {
+  const items = [
+    ["输入条数", result.input],
+    ["合并后页数", result.deduped],
+    ["被合并条数", result.ignored],
+    ["实际落盘页", result.landed.length],
+    ["未落盘页", result.missing.length],
+    ["物理写入增量", "+" + result.writes_delta],
+    ["擦除次数增量", "+" + result.erases_delta],
+  ];
+  return items.map(([label, value]) =>
+    `<div class="stat"><div class="label">${esc(label)}</div><div class="value">${esc(value)}</div></div>`
+  ).join("");
+}
+
+function batchLists(result) {
+  const landedRows = result.landed.map((p) =>
+    `<tr><td class="mono">L${p.lpn}</td><td class="mono">${p.block} / p${p.page}</td>
+     <td>${p.cold ? "冷数据" : "普通"}</td>
+     <td class="mono">${p.overwrote ? `${p.overwrote.block}/p${p.overwrote.page} → 无效` : "首次写入"}</td></tr>`
+  ).join("") || `<tr><td colspan="4" class="meta">无</td></tr>`;
+  const missingRows = result.missing.map((p) => {
+    const pre = p.pre
+      ? `${p.pre.block} / p${p.pre.page}（保留“${esc(p.pre.content)}”）`
+      : "批前未写入";
+    return `<tr><td class="mono">L${p.lpn}</td><td>${esc(p.reason)}</td><td>${pre}</td>
+      <td>${p.retried ? "已重试" : "未获重试机会"}</td></tr>`;
+  }).join("") || `<tr><td colspan="4" class="meta">无</td></tr>`;
+  const rounds = result.rounds.map((r) => {
+    const rows = r.pages.map((p) =>
+      `<span class="round-item ${p.result}">L${p.lpn} ${p.result === "written" ? `→ ${p.block}/p${p.page}` : "受阻"}</span>`
+    ).join("");
+    return `<div class="round"><span class="round-label">第 ${r.index} 轮</span>${rows}</div>`;
+  }).join("");
+  return `
+    <div class="two-col">
+      <div>
+        <h3>实际落盘（${result.landed.length}）</h3>
+        <table class="table"><thead><tr><th>逻辑页</th><th>物理位置</th><th>类型</th><th>覆盖</th></tr></thead>
+        <tbody>${landedRows}</tbody></table>
+      </div>
+      <div>
+        <h3>未落盘（${result.missing.length}）</h3>
+        <table class="table"><thead><tr><th>逻辑页</th><th>原因</th><th>批前映射</th><th>重试</th></tr></thead>
+        <tbody>${missingRows}</tbody></table>
+      </div>
+    </div>
+    <h3>写入轮次</h3>
+    ${rounds || `<p class="meta">—</p>`}
+    ${result.reclaimed.length ? `<p class="meta">本轮发生回收擦除的块：${result.reclaimed.map(esc).join("、")}</p>` : ""}
+  `;
+}
+
+function renderBatch(result) {
+  const kind = result.status === "success" ? "ok" : result.status === "partial" ? "warn" : "err";
+  const prefix = { success: "全部落盘：", partial: "部分落盘：", aborted: "整批撤回：" }[result.status] || "";
+  setResult(document.getElementById("batchResult"), prefix + result.message, kind);
+  document.getElementById("batchSummary").innerHTML = batchSummary(result);
+  document.getElementById("batchLists").innerHTML = batchLists(result);
+}
+
+function clearBatchOutput() {
+  setResult(document.getElementById("batchResult"), "", "");
+  document.getElementById("batchSummary").innerHTML = "";
+  document.getElementById("batchLists").innerHTML = "";
+}
+
+function showBatchError(message) {
+  clearBatchOutput();
+  if (message) setResult(document.getElementById("batchResult"), message, "err");
+}
+
+const OVERWRITE_SAMPLE = `1,冷,归档版本 A · 同一页先写的会被合并
+2,冷,归档版本 A · L2
+1,冷,归档版本 B · L1 只保留这一条（末条）
+3,冷,归档版本 A · L3
+9,热,在线更新 v1
+9,热,在线更新 v2 · 同页也取这条末条`;
+
+const MIXED_SAMPLE = `7,冷,把 L7 搬到冷池的高磨损块
+101,热,覆盖普通页 L101
+1,热,把冷页 L1 改写为热数据（跨池覆盖）
+1,冷,又把 L1 改回冷数据（同页只留这条末条）
+999,冷,新增冷页 L999`;
+
+function fillBatchSample(text) {
+  document.getElementById("batchInput").value = text;
+  clearBatchOutput();
+}
+
+document.getElementById("sampleOverwriteBtn").addEventListener("click", () => fillBatchSample(OVERWRITE_SAMPLE));
+document.getElementById("sampleMixedBtn").addEventListener("click", () => fillBatchSample(MIXED_SAMPLE));
+
+document.getElementById("batchBtn").addEventListener("click", async () => {
+  const { entries, errors } = parseBatchText(document.getElementById("batchInput").value);
+  if (errors.length) {
+    showBatchError(errors.join("\n"));
+    return;
+  }
+  if (!entries.length) {
+    showBatchError("没有可执行的写入记录。每行格式：逻辑页号,冷热标记,内容");
+    return;
+  }
+  const keepPartial = document.getElementById("keepPartial").checked;
+  const { data } = await jpost("/api/write-batch", {
+    writes: entries,
+    keep_partial: keepPartial,
+  });
+  if (data.status) {
+    renderBatch(data);
+  } else {
+    showBatchError(data.error || "批量写入失败。");
+  }
+  await refresh();
+});
+
 let state = null;
 
 async function refresh() {
@@ -117,6 +267,9 @@ async function refresh() {
   }
   const migrateOut = document.getElementById("migrateResult");
   if (!migrateOut.textContent) renderMigration(state.last_migration);
+  if (!document.getElementById("batchResult").textContent && state.last_batch) {
+    renderBatch(state.last_batch);
+  }
   if (!document.getElementById("lpn").dataset.touched && state.logical_pages.length) {
     document.getElementById("lpn").value = state.logical_pages[0].lpn;
   }
@@ -198,6 +351,7 @@ document.getElementById("resetBtn").addEventListener("click", async () => {
   document.getElementById("lpn").dataset.touched = "";
   document.getElementById("migrateResult").textContent = "";
   document.getElementById("writeResult").textContent = "";
+  clearBatchOutput();
   await refresh();
 });
 
